@@ -10,9 +10,9 @@
 //! (`nativePicked`); the native loop answers the dialog with it as blobs. A
 //! photo of a type programs don't read (HEIC) comes re-encoded as JPEG, the
 //! camera's picture as a JPEG with its pixels upright, and documents as
-//! they are. A video, which may not fit in memory, comes as the path of a
-//! copy in the app's cache instead. One request is open at a time: opening
-//! another answers the one still open with nothing.
+//! they are. Only pictures come whole: anything else may not fit in memory
+//! and comes as the path of a copy in the app's cache. One request is open at a
+//! time: opening another answers the one still open with nothing.
 
 use std::{
 	ffi::c_void,

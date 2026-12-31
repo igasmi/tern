@@ -270,9 +270,17 @@ fn picture_at(path: &Path) -> io::Result<Option<(&'static str, Vec<u8>)>> {
 mod tests {
 	use super::picture_at;
 	#[cfg(desktop)]
-	use super::{Tern, shared};
+	use super::{Blob, PathBuf, PickSource, Tern, attach, shared};
 	#[cfg(desktop)]
-	use crate::{session::Session, settings::Settings};
+	use crate::{
+		daemon::{
+			client::{Welcome, recording},
+			identity::Identity,
+			wire::{self, Reply, Request},
+		},
+		session::Session,
+		settings::Settings,
+	};
 
 	/// What a program's link was handed.
 	#[cfg(desktop)]
@@ -298,9 +306,10 @@ mod tests {
 		}
 	}
 
-	/// A window whose focused pane's program turned `modes` on.
+	/// Has pane `pane` show a program that turned `modes` on, and tells what
+	/// it is sent.
 	#[cfg(desktop)]
-	fn program(modes: &[u8]) -> (Tern, u64, flume::Receiver<Sent>) {
+	fn run(app: &mut Tern, pane: u64, modes: &[u8]) -> flume::Receiver<Sent> {
 		struct Heard(flume::Sender<Sent>);
 		impl stencil_term::Link for Heard {
 			fn write(&mut self, bytes: &[u8]) {
@@ -321,15 +330,104 @@ mod tests {
 			fn clear(&mut self) {}
 		}
 
-		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
-		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
-		let pane = app.session.focus_id().expect("a pane");
 		let mut screen = stencil_term::Screen::new(80, 24);
 		screen.feed(modes);
 		let (tx, rx) = flume::unbounded();
 		let term = stencil_term::Terminal::remote(screen, Heard(tx), &stencil_term::Inbox::new());
 		app.session.pane_mut(pane).expect("the pane").term = Some(term);
+		rx
+	}
+
+	/// A window whose focused pane's program turned `modes` on.
+	#[cfg(desktop)]
+	fn program(modes: &[u8]) -> (Tern, u64, flume::Receiver<Sent>) {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let pane = app.session.focus_id().expect("a pane");
+		let rx = run(&mut app, pane, modes);
 		(app, pane, rx)
+	}
+
+	/// A program that reads one paste at a time (omp) loses one that comes
+	/// while it reads another: what is picked together is one paste, of the
+	/// copies' paths on the pane's host, and a picture picked alone its bytes.
+	#[cfg(desktop)]
+	#[test]
+	fn items_picked_together_are_one_paste_and_a_picture_alone_its_bytes() {
+		let (dir, shot) = picture();
+		let clips = ["one.mp4", "two.mov"].map(|name| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, name).unwrap();
+			path
+		});
+		let photo = Blob {
+			name:  String::from("photo.png"),
+			mime:  String::from("image/png"),
+			bytes: std::fs::read(shot).unwrap().into(),
+		};
+
+		let (client, asked) = recording(wire::VERSION, None);
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let welcome = Welcome {
+			ids:      1,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  wire::VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		};
+		app.session
+			.attach_client("me@desk", client.clone(), welcome)
+			.expect("attaches");
+		let pane = app.session.focus_id().expect("its pane");
+		let rx = run(&mut app, pane, b"\x1b[?5522h");
+
+		attach(&mut app, pane, PickSource::Photos, &[], &[photo.clone()]);
+		assert_eq!(rx.drain().collect::<Vec<_>>(), [Sent::png()]);
+
+		attach(&mut app, pane, PickSource::Photos, &clips, &[photo]);
+		assert!(rx.is_empty(), "nothing is pasted before the copies are there");
+		// The host, answering the upload's worker.
+		let mut copied: Vec<PathBuf> = Vec::new();
+		let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+		let pasted = loop {
+			let requests = std::mem::take(&mut *asked.lock());
+			for request in requests {
+				match request {
+					Request::ListDir { id, .. } => client.replay(Reply::Dir {
+						id,
+						root: String::from("/host"),
+						entries: Vec::new(),
+						done: true,
+						error: None,
+					}),
+					Request::Put { id, path, .. } => {
+						copied.push(path.into());
+						client.replay(Reply::Put { id });
+					},
+					_ => {},
+				}
+			}
+			super::super::upload::poll(&mut app);
+			if let Ok(sent) = rx.try_recv() {
+				break sent;
+			}
+			assert!(std::time::Instant::now() < end, "never pasted; copied {copied:?}");
+			std::thread::sleep(std::time::Duration::from_millis(2));
+		};
+		let Sent::Pasted(text, flavors) = pasted else {
+			panic!("typed {pasted:?}");
+		};
+		assert!(flavors.is_empty());
+		assert_eq!(copied.len(), 3);
+		let at = ["photo.png", "one.mp4", "two.mov"].map(|name| text.find(name).expect(name));
+		assert!(at.is_sorted(), "in the order they go: {text}");
+		assert_eq!(text.matches("/host/").count(), 3, "each by its copy's path: {text}");
+		super::super::upload::poll(&mut app);
+		assert!(rx.is_empty(), "one paste");
 	}
 
 	/// A picture's file, in the folder returned with it.

@@ -58,8 +58,8 @@ pub enum Pick {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PickSource {
 	/// The file picker. iOS copies the chosen files and answers with their
-	/// paths; Android answers with their contents as [`Blob`]s, but copies
-	/// videos as iOS does.
+	/// paths; Android does the same but for pictures, which it answers with
+	/// as [`Blob`]s.
 	#[default]
 	Files,
 	/// The photo library, where the device has one: iOS's Photos picker and

@@ -174,6 +174,12 @@ final class ShareViewController: UIViewController {
 			if let file {
 				return done(Self.store(file as NSURL, provider: provider, type: type, transcode: transcode, as: index, into: share))
 			}
+			// loadItem may hand over a whole video, past the memory an
+			// extension gets.
+			guard type.conforms(to: .image) else {
+				Self.log.error("a video came without a file")
+				return done(false)
+			}
 			// Some providers register only an object (Markup's edited
 			// screenshot: a UIImage), which loadItem hands over.
 			provider.loadItem(forTypeIdentifier: type.identifier) { item, error in

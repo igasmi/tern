@@ -348,11 +348,13 @@ fn subject(share: &ShareData) -> String {
 		files
 			if files
 				.iter()
-				.any(|f| FileType::from_path(f).is_some_and(|kind| kind.class() == Class::Video)) =>
+				.all(|f| FileType::from_path(f).is_some_and(|kind| kind.class() == Class::Image)) =>
 		{
+			tr!("stage.received.pictures", count = files.len())
+		},
+		files => {
 			tr!("files_carly.files_ops.count_plural_one_item_other_items", count = files.len())
 		},
-		files => tr!("stage.received.pictures", count = files.len()),
 	}
 }
 

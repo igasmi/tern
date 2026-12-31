@@ -815,8 +815,10 @@ public final class StencilActivity extends NativeActivity {
      * Reads what was picked at {@code uris} and hands it to native code as request
      * {@code id}'s answer (off the UI thread); an item that can't be read is left out.
      * {@code photos} of a type programs don't read (HEIC) are re-encoded as JPEG;
-     * documents pass as they are. A video, which may not fit in memory, is copied to a
-     * new share directory under {@code received} and handed over as its path.
+     * documents pass as they are. Only what its provider calls an image is read into
+     * memory: anything else, a video or an item of no certain type, may not fit there, so
+     * it is copied to a new share directory under {@code received} and handed over as its
+     * path.
      */
     private static void readPicked(
             ContentResolver resolver, long id, ArrayList<Uri> uris, boolean photos,
@@ -830,11 +832,11 @@ public final class StencilActivity extends NativeActivity {
         for (Uri uri : uris) {
             try {
                 String mime = resolver.getType(uri);
-                if (mime != null && FileMedia.video(mime)) {
+                if (mime == null || !FileMedia.image(mime)) {
                     if (dir == null) {
                         dir = ReceivedShare.newShareDir(received, System.currentTimeMillis());
                     }
-                    paths.add(copyItem(resolver, uri, mime, dir, taken));
+                    paths.add(copyItem(resolver, uri, mime, dir, taken, fallbackName));
                     continue;
                 }
                 byte[] bytes = readAll(resolver, uri);
@@ -867,15 +869,16 @@ public final class StencilActivity extends NativeActivity {
 
     /**
      * Copies the item at {@code uri}, of type {@code mime} (null: unknown), into the
-     * share directory {@code dir} under a name not in {@code taken}, which it joins,
-     * and returns the copy's path.
+     * share directory {@code dir} under a name not in {@code taken}, which it joins, and
+     * returns the copy's path. An item its provider doesn't name is a "video" when it is
+     * one, else {@code unnamed}.
      */
     private static String copyItem(
-            ContentResolver resolver, Uri uri, String mime, File dir, HashSet<String> taken)
-            throws IOException {
-        String unnamed = mime != null && FileMedia.video(mime) ? "video" : null;
+            ContentResolver resolver, Uri uri, String mime, File dir, HashSet<String> taken,
+            String unnamed) throws IOException {
+        String fallback = mime != null && FileMedia.video(mime) ? "video" : unnamed;
         File file = new File(dir, ReceivedShare.fileName(
-                displayName(resolver, uri, unnamed), FileMedia.extension(mime), taken));
+                displayName(resolver, uri, fallback), FileMedia.extension(mime), taken));
         try (InputStream in = resolver.openInputStream(uri)) {
             if (in == null) {
                 throw new IOException("no stream for an item");
@@ -1158,7 +1161,7 @@ public final class StencilActivity extends NativeActivity {
                     Log.w(TAG, "a share item is no image, video or text: " + mime);
                     continue;
                 }
-                paths.add(copyItem(resolver, uri, mime, dir, taken));
+                paths.add(copyItem(resolver, uri, mime, dir, taken, null));
             } catch (IOException | RuntimeException e) {
                 Log.w(TAG, "cannot read a share item", e);
             }
