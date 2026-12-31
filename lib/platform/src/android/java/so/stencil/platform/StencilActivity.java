@@ -215,7 +215,7 @@ public final class StencilActivity extends NativeActivity {
     private static native void nativePushToken(String token, String error);
 
     private static native void nativePicked(
-            long id, String[] names, String[] mimes, byte[][] data);
+            long id, String[] names, String[] mimes, byte[][] data, String[] paths);
 
     private static native String nativePictureType(byte[] bytes);
 
@@ -539,7 +539,7 @@ public final class StencilActivity extends NativeActivity {
 
     /** Answers native request {@code id} with nothing. */
     private static void pickedNothing(long id) {
-        nativePicked(id, new String[0], new String[0], new byte[0][]);
+        nativePicked(id, new String[0], new String[0], new byte[0][], new String[0]);
     }
 
     /**
@@ -559,22 +559,24 @@ public final class StencilActivity extends NativeActivity {
     /**
      * Called by native code on the UI thread: shows the system's photo picker for
      * native request {@code id} (Android 13's, else the image chooser; neither needs
-     * a storage permission). The pictures chosen come back through nativePicked
-     * once read, one of a type programs don't read (HEIC) as JPEG; a request still
-     * open is answered with none first.
+     * a storage permission). The pictures and videos chosen come back through
+     * nativePicked once read, a picture of a type programs don't read (HEIC) as JPEG;
+     * a request still open is answered with none first.
      */
     public void pickPhotos(long id, boolean multiple, String name) {
         beginPick(id, PICK_PHOTOS, name);
         Intent intent;
         if (Build.VERSION.SDK_INT >= 33) {
+            // Without a type it offers both pictures and videos.
             intent = new Intent(ACTION_PICK_IMAGES);
-            intent.setType(FileMediaCatalog.IMAGE);
             if (multiple) {
                 intent.putExtra(EXTRA_PICK_IMAGES_MAX, PICK_IMAGES_MAX);
             }
         } else {
             intent = new Intent(Intent.ACTION_GET_CONTENT);
-            intent.setType(FileMediaCatalog.IMAGE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                    new String[] {FileMediaCatalog.IMAGE, FileMediaCatalog.VIDEO});
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
         }
@@ -804,24 +806,37 @@ public final class StencilActivity extends NativeActivity {
         }
         final ContentResolver resolver = getContentResolver();
         final boolean photos = request == PICK_PHOTOS;
-        new Thread(() -> readPicked(resolver, id, uris, photos, name), "stencil-picker").start();
+        final File received = new File(getCacheDir(), ReceivedShare.DIR);
+        new Thread(() -> readPicked(resolver, id, uris, photos, name, received),
+                "stencil-picker").start();
     }
 
     /**
      * Reads what was picked at {@code uris} and hands it to native code as request
      * {@code id}'s answer (off the UI thread); an item that can't be read is left out.
      * {@code photos} of a type programs don't read (HEIC) are re-encoded as JPEG;
-     * documents pass as they are.
+     * documents pass as they are. A video, which may not fit in memory, is copied to a
+     * new share directory under {@code received} and handed over as its path.
      */
     private static void readPicked(
             ContentResolver resolver, long id, ArrayList<Uri> uris, boolean photos,
-            String fallbackName) {
+            String fallbackName, File received) {
         ArrayList<String> names = new ArrayList<>();
         ArrayList<String> mimes = new ArrayList<>();
         ArrayList<byte[]> data = new ArrayList<>();
+        ArrayList<String> paths = new ArrayList<>();
+        HashSet<String> taken = new HashSet<>();
+        File dir = null;
         for (Uri uri : uris) {
             try {
                 String mime = resolver.getType(uri);
+                if (mime != null && FileMedia.video(mime)) {
+                    if (dir == null) {
+                        dir = ReceivedShare.newShareDir(received, System.currentTimeMillis());
+                    }
+                    paths.add(copyItem(resolver, uri, mime, dir, taken));
+                    continue;
+                }
                 byte[] bytes = readAll(resolver, uri);
                 String name = displayName(resolver, uri, fallbackName);
                 String original = photos ? nativePictureType(bytes) : null;
@@ -847,7 +862,27 @@ public final class StencilActivity extends NativeActivity {
             }
         }
         nativePicked(id, names.toArray(new String[0]), mimes.toArray(new String[0]),
-                data.toArray(new byte[0][]));
+                data.toArray(new byte[0][]), paths.toArray(new String[0]));
+    }
+
+    /**
+     * Copies the item at {@code uri}, of type {@code mime} (null: unknown), into the
+     * share directory {@code dir} under a name not in {@code taken}, which it joins,
+     * and returns the copy's path.
+     */
+    private static String copyItem(
+            ContentResolver resolver, Uri uri, String mime, File dir, HashSet<String> taken)
+            throws IOException {
+        String unnamed = mime != null && FileMedia.video(mime) ? "video" : null;
+        File file = new File(dir, ReceivedShare.fileName(
+                displayName(resolver, uri, unnamed), FileMedia.extension(mime), taken));
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) {
+                throw new IOException("no stream for an item");
+            }
+            ReceivedShare.copy(in, file);
+        }
+        return file.getAbsolutePath();
     }
 
     /**
@@ -869,7 +904,7 @@ public final class StencilActivity extends NativeActivity {
             pickedNothing(id);
         } else {
             nativePicked(id, new String[] {name}, new String[] {FileMediaCatalog.JPEG},
-                    new byte[][] {jpeg});
+                    new byte[][] {jpeg}, new String[0]);
         }
     }
 
@@ -1111,7 +1146,6 @@ public final class StencilActivity extends NativeActivity {
                 Log.w(TAG, "a share item is no content link");
                 continue;
             }
-            File file = null;
             try {
                 ProviderInfo provider = packages.resolveContentProvider(uri.getAuthority(), 0);
                 if (provider != null && own.equals(provider.packageName)) {
@@ -1119,25 +1153,14 @@ public final class StencilActivity extends NativeActivity {
                     continue;
                 }
                 String mime = FileMedia.offered(resolver.getType(uri), type);
-                if (mime != null && !FileMedia.image(mime) && !ReceivedShare.isText(mime)) {
-                    Log.w(TAG, "a share item is no image or text: " + mime);
+                if (mime != null && !FileMedia.image(mime) && !FileMedia.video(mime)
+                        && !ReceivedShare.isText(mime)) {
+                    Log.w(TAG, "a share item is no image, video or text: " + mime);
                     continue;
                 }
-                String extension = FileMedia.extension(mime);
-                file = new File(dir, ReceivedShare.fileName(
-                        displayName(resolver, uri, null), extension, taken));
-                try (InputStream in = resolver.openInputStream(uri)) {
-                    if (in == null) {
-                        throw new IOException("no stream for a share item");
-                    }
-                    ReceivedShare.copy(in, file);
-                }
-                paths.add(file.getAbsolutePath());
+                paths.add(copyItem(resolver, uri, mime, dir, taken));
             } catch (IOException | RuntimeException e) {
                 Log.w(TAG, "cannot read a share item", e);
-                if (file != null) {
-                    file.delete();
-                }
             }
         }
         if (paths.isEmpty()) {
